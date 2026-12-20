@@ -1,0 +1,42 @@
+name: 功能建议与文档改进
+description: 建议新增协议、调整精选策略、改善订阅网站或补充使用说明。
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前可先搜索相似建议。每条 Issue 聚焦一个使用场景，示例请使用虚构数据，勿公开真实订阅链接、凭据或个人信息。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及的功能
+      options:
+        - 节点测活、延迟、去重或精选
+        - 协议支持与订阅格式
+        - Clash 分组、规则与模板
+        - 订阅网站与客户端体验
+        - 自动更新与部署
+        - 文档或使用教程
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想完成什么？目前遇到什么困难？
+      description: 文档问题请注明文件和章节。协议建议请注明需要兼容的客户端。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 希望改进后有什么效果？
+      description: 可以举一个具体例子，说明怎样判断改进已经满足需求。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 现有替代方案或参考资料（可选）
+      description: 可填写目前的处理方式，或提供公开的协议规范、客户端文档。

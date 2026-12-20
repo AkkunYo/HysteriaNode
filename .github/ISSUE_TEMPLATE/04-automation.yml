@@ -1,0 +1,48 @@
+name: 自动更新与部署
+description: GitHub Actions 失败、Release 附件未更新、本地聚合或 Worker 部署异常。
+title: "[自动化] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        若订阅未刷新，请先查看最近一次 Download Nodes 运行和 Release 附件时间。定时任务可能延后，测活失败时会保留上一次发布结果。Validate Website 只执行网站验证。
+
+        **反馈内容公开可见。** 请勿粘贴完整日志、环境变量、订阅源、节点凭据、Token、账户标识或本机路径。
+  - type: dropdown
+    id: component
+    attributes:
+      label: 出错的环节
+      options:
+        - Download Nodes · 定时触发或环境准备
+        - Download Nodes · 订阅获取、解析或去重
+        - Download Nodes · TCP 初筛或 Mihomo 测活
+        - Download Nodes · 文件生成或 Release 发布
+        - Validate Website · 网站测试、类型检查或构建
+        - 本地运行聚合脚本
+        - Cloudflare Worker 自行部署
+        - 暂时无法确定
+    validations:
+      required: true
+  - type: input
+    id: run
+    attributes:
+      label: 运行编号或发生时间（含时区）
+      description: 本仓库的 Actions 只需填写运行编号。自行部署时请注明提交短哈希或代码获取日期。
+    validations:
+      required: true
+  - type: textarea
+    id: failure
+    attributes:
+      label: 失败步骤和实际影响
+      description: 写明如何触发、上次成功时间及第一条具体报错。若涉及测活，可附各阶段节点数量，无需提供节点内容。
+      placeholder: |
+        定时运行，安装 Mihomo 成功，但控制器未就绪。
+        Stage A 通过 100 个节点，Stage B 未完成，Release 仍是上一批文件。
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: 相关版本（自行运行时填写）
+      placeholder: 操作系统及 Python、Mihomo、Node.js 或 Wrangler 版本

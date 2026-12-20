@@ -1,0 +1,48 @@
+name: 订阅下载与网站
+description: 文件下载失败、内容过期、网页统计异常、复制或一键导入按钮无响应。
+title: "[订阅] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        网站会缓存 Release 附件约 5 分钟。若刚发布的文件还没更新，可稍后重试并对比 GitHub 直连。文件已经下载但客户端报解析错误，请选「客户端导入与配置」。
+
+        **反馈内容公开可见。** 只填文件名、路径或错误码。不要公开完整链接、请求头、Cookie、Token 或个人信息。
+  - type: dropdown
+    id: source
+    attributes:
+      label: 哪些入口出现问题？
+      multiple: true
+      options:
+        - 订阅网站或 /api/status
+        - 网站订阅接口（/sub/）
+        - GitHub Release 直连
+        - README 中的镜像
+        - 自行部署的网站
+    validations:
+      required: true
+  - type: input
+    id: resource
+    attributes:
+      label: 受影响的文件、路径或页面操作
+      placeholder: 例如 /sub/clash、selected.txt 或「复制链接」按钮
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 发生时间、时区及访问工具
+      placeholder: 例如 12 月 20 日 08:30（UTC+8），手机浏览器或客户端名称和版本
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 操作步骤、预期和实际结果
+      description: 如有错误请提供状态码或简短的脱敏提示。若内容过期，请写明两处显示的更新时间或节点数。
+      placeholder: |
+        在客户端更新 Clash 订阅时返回 HTTP 403，预期下载 YAML。
+        同一设备用浏览器访问正常，GitHub 直连也正常。
+    validations:
+      required: true

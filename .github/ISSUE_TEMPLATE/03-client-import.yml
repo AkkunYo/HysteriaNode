@@ -1,0 +1,54 @@
+name: 客户端导入与配置
+description: 文件可下载，但导入失败、配置解析报错、协议参数丢失或分组规则异常。
+title: "[兼容性] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Clash / Mihomo 使用 `clash.yaml`，其余订阅是 URI 列表。VMess 单独提供 URI，不包含在 Clash 配置中。
+
+        **反馈内容公开可见。** 请保留报错行号和字段名，删除字段值、节点地址、订阅链接、凭据和个人信息。不要上传完整配置。
+  - type: input
+    id: client
+    attributes:
+      label: 系统、客户端及内核版本
+      description: 请注明客户端名称和版本。使用 Clash 系客户端时，尽量一并填写 Mihomo 内核版本。
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: 导入的文件
+      multiple: true
+      options:
+        - clash.yaml
+        - subscribe.txt
+        - selected.txt
+        - hysteriaNode.txt
+        - vless.txt
+        - vmess.txt
+        - trojan.txt
+    validations:
+      required: true
+  - type: input
+    id: snapshot
+    attributes:
+      label: 文件更新时间与时区
+      description: 找不到发布时间时，可填写下载时间。
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 如何复现？预期和实际结果有什么差异？
+      description: 说明是链接订阅、本地文件还是一键导入。涉及特定协议时，可用节点显示名和缺失字段名定位。
+      placeholder: |
+        通过订阅链接导入后，某个 VLESS 节点缺少预期的 REALITY 参数。
+        同一批次的 Clash 配置可用，URI 导入后缺少的字段为……
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: 脱敏后的错误摘要
+      description: 只需第一条相关报错。请先检查报错中是否包含原始节点内容。
+      render: text

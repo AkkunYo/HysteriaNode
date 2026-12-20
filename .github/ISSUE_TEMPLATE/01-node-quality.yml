@@ -1,0 +1,63 @@
+name: 节点连接与质量
+description: 订阅已导入，但节点无法连接、延迟过高、重复或地区标注异常。
+title: "[节点] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        节点编号会随发布变化。请先更新订阅，尽量用同一网络复测两次。网站显示「文件可获取」只代表订阅文件可以下载。
+
+        **反馈内容公开可见。** 只填写节点显示名，不要粘贴订阅链接、节点 URI、服务器地址、UUID、密码、Token 或个人信息。
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: 遇到了什么问题？
+      options:
+        - 无法连接或频繁断开
+        - 延迟过高或波动明显
+        - 节点重复
+        - 地区标注或精选结果异常
+        - 其他节点质量问题
+    validations:
+      required: true
+  - type: dropdown
+    id: subscription
+    attributes:
+      label: 受影响的订阅
+      multiple: true
+      options:
+        - 全量（subscribe.txt）
+        - 精选（selected.txt）
+        - Clash（clash.yaml）
+        - Hysteria2（hysteriaNode.txt）
+        - VLESS（vless.txt）
+        - VMess（vmess.txt）
+        - Trojan（trojan.txt）
+    validations:
+      required: true
+  - type: input
+    id: snapshot
+    attributes:
+      label: 订阅更新时间与时区
+      description: 请填写网站或 Release 显示的更新时间。找不到时可填最后一次刷新订阅的时间。
+      placeholder: 例如 12 月 20 日 08:30（UTC+8）
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: 系统、客户端及版本
+      placeholder: 例如 Android 15，v2rayNG 版本号
+    validations:
+      required: true
+  - type: textarea
+    id: observation
+    attributes:
+      label: 受影响的节点和复测结果
+      description: 举一两个显示名即可。大面积异常请写明测试总数和失败数。网络类型、测速目标及超时设置可帮助对比结果。
+      placeholder: |
+        日本 01 [VLESS]，Wi-Fi 下两次 HTTPS 测试分别为 850 ms 和超时。
+        同一订阅中其他节点可以连接。切换到移动网络后两次均成功。
+    validations:
+      required: true
