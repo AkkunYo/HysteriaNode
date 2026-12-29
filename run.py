@@ -10,6 +10,7 @@ import asyncio
 import subprocess
 import shutil
 import tempfile
+import time
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -31,7 +32,10 @@ SUPPORTED_PROTOCOLS = {"vmess", "vless", "trojan", "hysteria2", "hy2", "tuic"}
 CHECK_URL = "https://cp.cloudflare.com/generate_204"
 MAX_DELAY_MS = 2000
 CHECK_ROUNDS = 2
-CHECK_BATCH_SIZE = 32  # At most 64 concurrent requests including Clash and URI variants.
+CHECK_BATCH_SIZE = 64
+CHECK_PARALLEL_BATCHES = 4  # Up to two configurations per node (URI and Clash).
+QUIC_BATCH_SIZE = 32
+QUIC_TYPES = {"hysteria2", "hy2", "tuic"}
 
 
 class HealthCheckError(RuntimeError):
@@ -655,7 +659,7 @@ def deduplicate_proxies(proxies):
 async def _check_single_tcp(p, sem, timeout=2.0):
     # Hysteria2 与 TUIC 为纯 UDP/QUIC 协议，跳过 Stage A TCP 握手避免误杀，由 Stage B 真实 QUIC 测活
     p_type = p.get("type", "").lower()
-    if p_type in ("hysteria2", "hy2", "tuic"):
+    if p_type in QUIC_TYPES:
         return p
 
     async with sem:
@@ -670,7 +674,7 @@ async def _check_single_tcp(p, sem, timeout=2.0):
         except Exception:
             return None
 
-async def _tcp_ping_stage_a(proxies, max_concurrency=64, timeout=MAX_DELAY_MS / 1000):
+async def _tcp_ping_stage_a(proxies, max_concurrency=256, timeout=MAX_DELAY_MS / 1000):
     sem = asyncio.Semaphore(max_concurrency)
     tasks = [_check_single_tcp(p, sem, timeout) for p in proxies]
     results = await asyncio.gather(*tasks)
@@ -691,7 +695,19 @@ def find_mihomo_executable():
             return str(c)
     return None
 
-def _probe_config(proxies, temp_dir, controller_port):
+def _probe_batches(indexed_proxies):
+    # Keep QUIC on the original serial schedule. Concurrent handshake bursts
+    # can cause every UDP node in otherwise healthy batches to time out.
+    tcp, quic = [], []
+    for index, proxy in indexed_proxies:
+        bucket = quic if proxy["type"] in QUIC_TYPES else tcp
+        bucket.append((index, proxy))
+    for prefix, items, size in (("check", tcp, CHECK_BATCH_SIZE), ("quic", quic, QUIC_BATCH_SIZE)):
+        for start in range(0, len(items), size):
+            yield f"{prefix}_{start}", items[start:start + size]
+
+
+def _probe_config(indexed_proxies, temp_dir, controller_port):
     """Let Mihomo import both the exported URIs and the original Clash options."""
     cfg = {
         "external-controller": f"127.0.0.1:{controller_port}",
@@ -701,11 +717,10 @@ def _probe_config(proxies, temp_dir, controller_port):
     }
     candidates = []
     batches = {}
-    for start in range(0, len(proxies), CHECK_BATCH_SIZE):
-        feed = f"feed_{start}"
-        group = f"check_{start}"
+    for group, entries in _probe_batches(indexed_proxies):
+        feed = f"feed_{group}"
         links, clash_names, names = [], [], set()
-        for i, proxy in enumerate(proxies[start:start + CHECK_BATCH_SIZE], start):
+        for i, proxy in entries:
             protocol = proxy["type"]
             uri_name = f"u_{i}_{protocol}"
             try:
@@ -723,7 +738,7 @@ def _probe_config(proxies, temp_dir, controller_port):
                 clash_names.append(clash_name)
                 required.append(clash_name)
             names.update(required)
-            candidates.append((proxy, required))
+            candidates.append((i, required))
         if not links:
             continue
         filename = f"{feed}.txt"
@@ -755,26 +770,29 @@ def _controller_json(url):
 
 def _verified_delays(controller, batches):
     query = urllib.parse.urlencode({"url": CHECK_URL, "expected": 204, "timeout": MAX_DELAY_MS})
-    active = {group: set(names) for group, names in batches.items()}
-    for round_no in range(CHECK_ROUNDS):
-        for group, remaining in active.items():
-            if not remaining:
-                continue
-            delays = _controller_json(f"{controller}/group/{group}/delay?{query}")
-            if not isinstance(delays, dict) or any(
-                name not in batches[group] or type(ms) not in (int, float) or not math.isfinite(ms)
-                for name, ms in delays.items()
-            ):
-                raise HealthCheckError("Mihomo controller returned invalid delay data")
-            remaining.intersection_update(name for name, ms in delays.items() if 0 < ms <= MAX_DELAY_MS)
-        count = sum(map(len, active.values()))
-        log(f"HTTPS round {round_no + 1}/{CHECK_ROUNDS}: {count} configurations within {MAX_DELAY_MS} ms.")
-        if not count:
-            return {}
 
-    # Group delay can be positive for a non-204 response. Only the per-URL
-    # history records zero when Mihomo's expected status check failed.
-    pending = set().union(*active.values())
+    def measure(group):
+        delays = _controller_json(f"{controller}/group/{group}/delay?{query}")
+        if not isinstance(delays, dict) or any(
+            name not in batches[group] or type(ms) not in (int, float) or not math.isfinite(ms)
+            for name, ms in delays.items()
+        ):
+            raise HealthCheckError("Mihomo controller returned invalid delay data")
+        return {name for name, ms in delays.items() if 0 < ms <= MAX_DELAY_MS}
+
+    pending = set()
+    tcp = [group for group in batches if not group.startswith("quic_")]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=CHECK_PARALLEL_BATCHES) as pool:
+        for passed in pool.map(measure, tcp):
+            pending.update(passed)
+    for group in batches:
+        if group.startswith("quic_"):
+            pending.update(measure(group))
+    if not pending:
+        return {}
+
+    # A positive group delay can include non-204 responses. Each fresh core
+    # must also report exactly one successful per-URL sample for this round.
     providers = _controller_json(f"{controller}/providers/proxies")["providers"]
     verified = {}
     for provider in providers.values():
@@ -785,13 +803,11 @@ def _verified_delays(controller, batches):
             pending.remove(name)
             status = item.get("extra", {}).get(CHECK_URL, {})
             history = status.get("history", [])
-            if len(history) != CHECK_ROUNDS:
+            if len(history) != 1:
                 raise HealthCheckError("Mihomo returned incomplete HTTPS check history")
-            samples = [entry["delay"] for entry in history]
-            if status.get("alive") is True and all(
-                type(ms) in (int, float) and 0 < ms <= MAX_DELAY_MS for ms in samples
-            ):
-                verified[name] = max(samples)
+            ms = history[0]["delay"]
+            if status.get("alive") is True and type(ms) in (int, float) and 0 < ms <= MAX_DELAY_MS:
+                verified[name] = ms
     if pending:
         raise HealthCheckError("Mihomo omitted HTTPS check results")
     return verified
@@ -815,8 +831,6 @@ def mihomo_controller(mihomo_bin, temp_dir, cfg):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
-        import time
-
         controller_ready = False
         for _ in range(16):
             if proc.poll() is not None:
@@ -851,41 +865,50 @@ def _mihomo_delay_stage_b(proxies, mihomo_bin):
     if not mihomo_bin:
         raise HealthCheckError("Mihomo executable is unavailable")
 
-    temp_dir = None
+    # Keep original indices even when the next round compacts sparse batches.
+    # A node advances only when every format it publishes passed this round.
+    worst = dict.fromkeys(range(len(proxies)), 0)
     try:
-        temp_dir = tempfile.mkdtemp(prefix="mihomo_probe_")
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            controller_port = sock.getsockname()[1]
-        cfg, batches, candidates = _probe_config(proxies, temp_dir, controller_port)
-        if not candidates:
-            return []
-        with mihomo_controller(mihomo_bin, temp_dir, cfg) as controller:
-            delays = _verified_delays(controller, batches)
-        # Rank by the slowest successful request, without attaching scores to the export.
-        ranked = [(max(delays[n] for n in names), proxy) for proxy, names in candidates
-                  if all(n in delays for n in names)]
-        ranked.sort(key=lambda pair: pair[0])
-        return [proxy for _, proxy in ranked]
+        with tempfile.TemporaryDirectory(prefix="mihomo_probe_") as parent:
+            for round_no in range(1, CHECK_ROUNDS + 1):
+                start = time.monotonic()
+                temp_dir = Path(parent, str(round_no))
+                temp_dir.mkdir()
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    controller_port = sock.getsockname()[1]
+                indexed = [(i, proxies[i]) for i in worst]
+                cfg, batches, candidates = _probe_config(indexed, temp_dir, controller_port)
+                if not candidates:
+                    return []
+                with mihomo_controller(mihomo_bin, str(temp_dir), cfg) as controller:
+                    delays = _verified_delays(controller, batches)
+                worst = {
+                    i: max(worst[i], *(delays[name] for name in names))
+                    for i, names in candidates if all(name in delays for name in names)
+                }
+                quic_passed = sum(proxies[i]["type"] in QUIC_TYPES for i in worst)
+                log(f"HTTPS round {round_no}/{CHECK_ROUNDS}: {len(worst)}/{len(indexed)} nodes passed "
+                    f"in {time.monotonic() - start:.2f}s ({len(batches)} batches, {quic_passed} QUIC nodes passed).")
+                if not worst:
+                    return []
+
+        return [proxies[i] for i in sorted(worst, key=lambda i: (worst[i], i))]
     except HealthCheckError:
         raise
     except Exception as error:
         raise HealthCheckError(f"Mihomo verification failed ({type(error).__name__})") from None
-    finally:
-        if temp_dir is not None:
-            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def filter_live_nodes(proxies):
     log(f"Stage A: Fast TCP ping check for {len(proxies)} nodes...")
-    import time
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
         stage_a_alive = asyncio.run(_tcp_ping_stage_a(proxies))
     except Exception as e:
         raise HealthCheckError(f"Stage A TCP ping failed ({type(e).__name__})") from None
 
-    t1 = time.time()
+    t1 = time.monotonic()
     log(f"Stage A completed in {t1-t0:.2f}s: {len(stage_a_alive)}/{len(proxies)} reachable.")
 
     if not stage_a_alive:
@@ -896,9 +919,9 @@ def filter_live_nodes(proxies):
         raise HealthCheckError("Mihomo executable is unavailable")
 
     log(f"Stage B: {CHECK_ROUNDS} HTTPS 204 checks, limit {MAX_DELAY_MS} ms per request...")
-    t2 = time.time()
+    t2 = time.monotonic()
     stage_b_alive = _mihomo_delay_stage_b(stage_a_alive, mihomo_bin)
-    t3 = time.time()
+    t3 = time.monotonic()
     log(f"Stage B completed in {t3-t2:.2f}s: {len(stage_b_alive)}/{len(stage_a_alive)} confirmed fully operational.")
     return stage_b_alive
 

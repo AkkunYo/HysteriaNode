@@ -11,13 +11,17 @@ from pathlib import Path
 import re
 import socket
 import tempfile
+import time
 import urllib.parse
 
 import run
 
 
 FILL_TARGET = 10
-BATCH_SIZE = 32
+BATCH_SIZE = 256  # Reuse one core across up to 8 waves, bounding open listener sockets.
+EXIT_WORKERS = 32
+LOOKUP_WORKERS = 3
+LOOKUP_BUDGET = 25  # Anonymous ProxyCheck allows 100 lookups/day, four scheduled runs.
 TIMEOUT = 5
 CLOUD = re.compile(r"hosting|cloud|alibaba|aliyun|ovh|datacamp|microsoft|google|digital[ -]?ocean|scaleway", re.I)
 
@@ -112,7 +116,7 @@ def probe_batch(binary, links):
             # Never probe a fallback route if a provider failed to import a URI.
             routes = [(port, links[i]) for i, port in enumerate(ports)
                       if groups.get(f"group{i}", {}).get("now") == f"uri{i}"]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=EXIT_WORKERS) as pool:
                 addresses = pool.map(check_exit, (port for port, _ in routes))
                 return [(ip, link) for ip, (_, link) in zip(addresses, routes) if ip]
 
@@ -171,26 +175,50 @@ def residential_tier(ip, asn_type):
 def select_links(exits, target=FILL_TARGET):
     tiers = {"家宽": [], "疑似家宽": [], "企业": []}
     checked = errors = isp_count = 0
-    for ip, link in exits.items():
-        try:
-            evidence = isp_evidence(ip)
-            if not evidence:
-                continue
-            if evidence == "isp":
-                isp_count += 1
-            # Anonymous ProxyCheck allows 100 lookups/day. Four scheduled runs.
-            if checked >= 25:
+    items = list(exits.items())
+    # Only submit one small window at a time. Consume results in input order
+    # so concurrent responses cannot change tier priority or the quota cutoff.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=LOOKUP_WORKERS) as pool:
+        start = 0
+        while start < len(items):
+            # Check for an exhausted quota before opening the parallel window.
+            width = 1 if start == 0 else LOOKUP_WORKERS
+            window = items[start:start + width]
+            start += len(window)
+            evidence = [(ip, link, pool.submit(isp_evidence, ip)) for ip, link in window]
+            lookups = []
+            limited = False
+            for ip, link, future in evidence:
+                try:
+                    kind = future.result()
+                except RateLimited:
+                    limited = True
+                    break
+                except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError, TypeError):
+                    errors += 1
+                    continue
+                if kind:
+                    isp_count += kind == "isp"
+                    lookups.append((link, pool.submit(residential_tier, ip, kind)))
+                    checked += 1
+                    if checked == LOOKUP_BUDGET:
+                        break
+            for link, future in lookups:
+                try:
+                    tier = future.result()
+                    if tier:
+                        tiers[tier].append(rename(link, suffix=f" [{tier}]-ISP"))
+                except RateLimited:
+                    limited = True
+                    break
+                except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError, TypeError):
+                    errors += 1
+            if limited:
+                run.log("Classification rate limit reached. Stopping lookups for this run.")
+                break
+            if checked == LOOKUP_BUDGET:
                 run.log("Residential lookup budget reached.")
                 break
-            checked += 1
-            tier = residential_tier(ip, evidence)
-            if tier:
-                tiers[tier].append(rename(link, suffix=f" [{tier}]-ISP"))
-        except RateLimited:
-            run.log("Classification rate limit reached. Stopping lookups for this run.")
-            break
-        except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError, TypeError):
-            errors += 1
     confirmed = tiers["家宽"]
     suspected = tiers["疑似家宽"][:max(0, target - len(confirmed))]
     enterprise = tiers["企业"][:max(0, target - len(confirmed) - len(suspected))]
@@ -204,9 +232,13 @@ def main():
     binary = run.find_mihomo_executable()
     if not binary:
         raise run.HealthCheckError("Mihomo unavailable")
+    start = time.monotonic()
     exits = unique_exits(binary, links)
-    run.log(f"ISP: {len(links)} input nodes, {len(exits)} distinct exits after initial checks.")
+    inspected = time.monotonic()
+    run.log(f"ISP: {len(links)} input nodes, {len(exits)} distinct exits after initial checks "
+            f"in {inspected - start:.2f}s.")
     selected = select_links(exits)
+    run.log(f"ISP classification completed in {time.monotonic() - inspected:.2f}s.")
     if not selected:
         run.log("No eligible ISP nodes. Keeping previous subscription if available.")
         return

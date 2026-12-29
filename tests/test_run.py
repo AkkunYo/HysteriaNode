@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 import urllib.error
@@ -324,7 +325,7 @@ class HealthCheckTests(unittest.TestCase):
         process = MagicMock()
         process.poll.return_value = 1 if exited else None
         if shutdown_timeout:
-            process.wait.side_effect = [subprocess.TimeoutExpired("mihomo", 5), 0]
+            process.wait.side_effect = [subprocess.TimeoutExpired("mihomo", 5), 0, 0]
         rounds = [payload, payload if second is None else second]
         calls = []
         def respond(request, **kwargs):
@@ -338,18 +339,21 @@ class HealthCheckTests(unittest.TestCase):
                 if isinstance(data, dict) and all(name.startswith("p_") for name in data):
                     uris = {name.replace("p_", "u_", 1): ms for name, ms in data.items()}
                     data = {**data, **(uris if uri_delays is None else uri_delays)}
+                    cfg = yaml.safe_load((probe_dir / str(len(calls)) / "config.yaml").read_text())
+                    names = {p["name"] for p in cfg["proxies"]}
+                    names.update(p.replace("p_", "u_", 1) for p in list(names))
+                    data = {k: v for k, v in data.items() if k in names}
             else:
                 self.assertEqual(url.path, "/providers/proxies")
                 providers = {"default": {"proxies": []}, "feed_0": {"proxies": []}}
                 for i in range(2):
                     for prefix, provider in (("p", "default"), ("u", "feed_0")):
                         name = f"{prefix}_{i}_vless"
-                        history = []
-                        for index, delays in enumerate(rounds):
-                            ms = delays.get(f"p_{i}_vless", 0)
-                            if prefix == "u" and uri_delays is not None:
-                                ms = uri_delays.get(name, 0)
-                            history.append({"delay": 0 if bad_status == (name, index) else ms})
+                        index = len(calls) - 1
+                        ms = rounds[index].get(f"p_{i}_vless", 0)
+                        if prefix == "u" and uri_delays is not None:
+                            ms = uri_delays.get(name, 0)
+                        history = [{"delay": 0 if bad_status == (name, index) else ms}]
                         info = {"alive": bool(history[-1]["delay"]), "history": history}
                         extra = {} if missing_history else {"https://cp.cloudflare.com/generate_204": info}
                         providers[provider]["proxies"].append({"name": name, "extra": extra})
@@ -380,7 +384,7 @@ class HealthCheckTests(unittest.TestCase):
                         self.assertEqual(start.call_args.kwargs["stderr"], subprocess.DEVNULL)
                     if shutdown_timeout:
                         process.kill.assert_called_once()
-                        self.assertEqual(process.wait.call_count, 2)
+                        self.assertEqual(process.wait.call_count, 3)
 
     def test_stage_b_returns_only_verified_nodes(self):
         result = self.run_stage_b({"p_0_vless": 120, "p_1_vless": 0})
@@ -436,11 +440,58 @@ class HealthCheckTests(unittest.TestCase):
 
     def test_dead_batch_does_not_hide_a_later_vmess_only_batch(self):
         groups = {"first": {"p0", "u0"}, "second": {"u1"}}
-        status = {"alive": True, "history": [{"delay": 1400}, {"delay": 900}]}
+        status = {"alive": True, "history": [{"delay": 1400}]}
         vmess = {"name": "u1", "extra": {run.CHECK_URL: status}}
-        responses = [{}, {"u1": 1400}, {"u1": 900}, {"providers": {"feed": {"proxies": [vmess]}}}]
-        with patch.object(run, "_controller_json", side_effect=responses):
+        barrier = threading.Barrier(2, timeout=3)
+        def respond(url):
+            if url.endswith("/providers/proxies"):
+                return {"providers": {"feed": {"proxies": [vmess]}}}
+            barrier.wait()
+            return {} if "/first/" in url else {"u1": 1400}
+        with patch.object(run, "_controller_json", side_effect=respond):
             self.assertEqual(run._verified_delays("http://localhost", groups), {"u1": 1400})
+
+    def test_second_round_compacts_only_complete_first_round_survivors(self):
+        nodes = [node(server=f"host{i}.invalid") for i in range(5)]
+        seen = []
+        def measure(controller, batches):
+            seen.append(list(batches.values()))
+            # Missing Clash for 0, missing URI for 2, both missing for 4.
+            delays = {"u_0_vless": 10, "p_2_vless": 20} if len(seen) == 1 else {}
+            for i, ms in [(1, 300 if len(seen) == 1 else 10), (3, 200)]:
+                delays.update({f"p_{i}_vless": ms, f"u_{i}_vless": ms})
+            return delays
+        with patch.object(run, "CHECK_BATCH_SIZE", 2), \
+                patch.object(run, "mihomo_controller", side_effect=lambda *_: contextlib.nullcontext("local")), \
+                patch.object(run, "_verified_delays", side_effect=measure):
+            self.assertEqual(run._mihomo_delay_stage_b(nodes, "core"), [nodes[3], nodes[1]])
+        self.assertEqual(len(seen[0]), 3)
+        self.assertEqual(seen[1], [{"u_1_vless", "p_1_vless", "u_3_vless", "p_3_vless"}])
+
+    def test_quic_batches_are_smaller_and_run_separately_from_tcp(self):
+        nodes = [node(type="hysteria2") for _ in range(32)] + [node(type="tuic")] + [node()] * 65
+        batches = dict(run._probe_batches(enumerate(nodes)))
+        self.assertEqual({group: len(items) for group, items in batches.items()},
+                         {"check_0": 64, "check_64": 1, "quic_0": 32, "quic_32": 1})
+        self.assertEqual(batches["quic_32"][0][0], 32)
+        seen = []
+        def respond(url):
+            group = urllib.parse.urlsplit(url).path.split("/")[2]
+            if group.startswith("quic_"):
+                self.assertIs(threading.current_thread(), threading.main_thread())
+                self.assertCountEqual(seen[:2], ["check_0", "check_64"])
+            seen.append(group)
+            return {}
+        with patch.object(run, "_controller_json", side_effect=respond):
+            self.assertEqual(run._verified_delays("http://localhost", batches), {})
+        self.assertEqual(seen[2:], ["quic_0", "quic_32"])
+
+    def test_extra_history_from_another_round_is_rejected(self):
+        status = {"alive": True, "history": [{"delay": 1}, {"delay": 2}]}
+        item = {"name": "u1", "extra": {run.CHECK_URL: status}}
+        responses = [{"u1": 2}, {"providers": {"feed": {"proxies": [item]}}}]
+        with patch.object(run, "_controller_json", side_effect=responses), self.assertRaises(run.HealthCheckError):
+            run._verified_delays("http://localhost", {"check_0": {"u1"}})
 
     def test_unresponsive_process_is_killed_and_reaped(self):
         self.assertEqual(self.run_stage_b({"p_0_vless": 120}, shutdown_timeout=True), [node()])

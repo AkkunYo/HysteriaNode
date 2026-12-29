@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -59,6 +60,18 @@ class ExitTests(unittest.TestCase):
             self.assertEqual(cfg["listeners"][0]["listen"], "127.0.0.1")
             self.assertFalse(Path(core.call_args.args[1]).exists())
 
+    def test_many_routes_share_one_core_and_keep_input_order(self):
+        links = [f"{LINK}{i}" for i in range(100)]
+        ports = list(range(9000, 9101))
+        groups = {f"group{i}": {"now": f"uri{i}"} for i in range(len(links))}
+        with patch.object(isp, "_ports", return_value=ports), \
+                patch.object(run, "mihomo_controller", return_value=contextlib.nullcontext("localhost")) as core, \
+                patch.object(run, "_controller_json", return_value={"proxies": groups}), \
+                patch.object(isp, "check_exit", side_effect=lambda port: str(port)):
+            exits = isp.unique_exits("core", links)
+        core.assert_called_once()
+        self.assertEqual(list(exits.items()), [(str(port), link) for port, link in zip(ports[1:], links)])
+
     def test_fastest_uri_survives_duplicates_across_batches(self):
         with patch.object(isp, "BATCH_SIZE", 1), patch.object(isp, "probe_batch", side_effect=[
             [(IP, LINK)], [(IP, "slower")], [("8.8.8.8", "next")],
@@ -111,12 +124,31 @@ class ClassificationTests(unittest.TestCase):
             self.assertEqual(isp.select_links({IP: LINK, "8.8.8.8": LINK}), [])
             lookup.assert_called_once_with(IP)
 
+    def test_concurrent_lookups_keep_input_order_and_stop_at_rate_limit(self):
+        entries = {f"192.0.2.{i}": LINK + str(i) for i in range(8)}
+        barrier = threading.Barrier(3, timeout=3)
+        def evidence(ip):
+            if ip.endswith(".0"):
+                return "isp"
+            barrier.wait()
+            return "isp"
+        def classify(ip, kind):
+            if ip.endswith(".3"):
+                raise isp.RateLimited
+            return "家宽"
+        with patch.object(isp, "isp_evidence", side_effect=evidence) as lookup, \
+                patch.object(isp, "residential_tier", side_effect=classify):
+            output = isp.select_links(entries)
+        self.assertEqual(lookup.call_count, 4)
+        self.assertEqual([run.parse_link(uri)["name"] for uri in output],
+                         [f"sample{i} [家宽]-ISP" for i in range(3)])
+
     def test_enterprise_isp_fills_only_after_residential_and_suspected(self):
         candidates = {f"192.0.2.{i}": LINK + str(i) for i in range(4)}
         categories = ["Business", None, "Business", "Residential"]
-        records = [allocation(category, ip) for ip, category in zip(candidates, categories)]
+        records = {ip: allocation(category, ip) for ip, category in zip(candidates, categories)}
         with patch.object(isp, "isp_evidence", return_value="isp"), \
-                patch.object(isp, "_get", side_effect=records):
+                patch.object(isp, "_get", side_effect=lambda host, path: records[path.split("/")[-1]]):
             output = isp.select_links(candidates, target=3)
         self.assertEqual([run.parse_link(uri)["name"] for uri in output],
                          ["sample3 [家宽]-ISP", "sample1 [疑似家宽]-ISP", "sample0 [企业]-ISP"])
@@ -133,7 +165,7 @@ class ClassificationTests(unittest.TestCase):
         links = {IP: LINK, "8.8.8.8": vmess, "9.9.9.9": LINK + "2"}
         for target, count in ((0, 1), (1, 1), (2, 2), (10, 3)):
             with patch.object(isp, "isp_evidence", return_value="isp"), \
-                    patch.object(isp, "residential_tier", side_effect=["疑似家宽", "家宽", "疑似家宽"]):
+                    patch.object(isp, "residential_tier", side_effect=lambda ip, _: "家宽" if ip == "8.8.8.8" else "疑似家宽"):
                 output = isp.select_links(links, target)
                 self.assertEqual(len(output), count)
                 decoded = run.parse_link(output[0])
