@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - run.py
+      - isp.py
       - template/**
       - tests/**
       - .github/workflows/main.yml
@@ -18,7 +19,8 @@ permissions:
 jobs:
   run-csjs:
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    # Allow 15 minutes for collection and up to 5 for optional ISP checks.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Prepare Env
@@ -72,6 +74,21 @@ jobs:
           SOURCES_SECRET: ${{ secrets.SOURCES_SECRET }}
         run: |
           python3 run.py
+      - name: Classify ISP exits
+        id: isp
+        continue-on-error: true
+        env:
+          IPAPI_IS_KEY: ${{ secrets.IPAPI_IS_KEY }}
+        run: timeout --kill-after=10s 290s python3 -B isp.py
+      - name: Record ISP subscription status
+        env:
+          ASSET: ${{ steps.isp.outputs.asset }}
+        run: |
+          if [[ -n "$ASSET" ]]; then
+            echo "- ISP 优选 \`isp.txt\` 本轮更新，共 $(wc -l < isp.txt) 条，家宽、疑似家宽和企业网络分别标注。" >> release_note.md
+          else
+            echo "- ISP 优选本轮未更新。如有旧版，请留意附件更新时间。" >> release_note.md
+          fi
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
@@ -84,6 +101,7 @@ jobs:
           files: |
             subscribe.txt
             selected.txt
+            ${{ steps.isp.outputs.asset }}
             hysteriaNode.txt
             yaml/clash.yaml
             type/*.txt

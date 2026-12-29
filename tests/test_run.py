@@ -201,6 +201,33 @@ class ExportTests(unittest.TestCase):
         clash = yaml.safe_load(Path("yaml/clash.yaml").read_text())
         self.assertEqual(clash["proxies"][1]["type"], "tuic")
 
+    def test_empty_protocol_clears_stale_release_asset(self):
+        Path("type").mkdir()
+        Path("type/vmess.txt").write_text("previous subscription\n")
+        self.run_aggregator([node()])
+        self.assertEqual(Path("type/vmess.txt").read_text().strip(), "")
+
+    def test_export_deduplicates_encoded_links_and_selects_fastest_distinct_endpoints(self):
+        # The checker ranks by worst latency. Extra YAML fields and VMess ps
+        # differ between feeds even when the exported connection is identical.
+        fastest = node(name="fast", server="a.invalid", **{"ws-opts": {"path": "/a"}})
+        alias = dict(fastest, name="alias", **{"packet-encoding": "xudp"})
+        other_path = dict(fastest, name="another path", **{"ws-opts": {"path": "/b"}})
+        second = node(name="second", server="b.invalid")
+        slow = node(name="slow", server="c.invalid")
+        vmess = node(type="vmess", name="vm1", server="d.invalid")
+        vmess_alias = dict(vmess, name="vm2", **{"packet-encoding": "xudp"})
+        ranked = [fastest, alias, other_path, second, slow, vmess, vmess_alias]
+        self.run_aggregator(ranked[::-1], health_check=lambda _: ranked)
+        links = Path("subscribe.txt").read_text().splitlines()
+        self.assertEqual(links, [run.to_link(p) for p in (fastest, other_path, second, slow, vmess)])
+        self.assertEqual(Path("selected.txt").read_text().splitlines(), [links[0], links[2]])
+        self.assertEqual(Path("type/vless.txt").read_text().splitlines(), links[:4])
+        self.assertEqual(Path("type/vmess.txt").read_text().splitlines(), links[4:])
+        clash = yaml.safe_load(Path("yaml/clash.yaml").read_text())
+        self.assertEqual([p["name"] for p in clash["proxies"][1:]], ["fast", "another path", "second", "slow"])
+        self.assertFalse(any("delay" in key for p in clash["proxies"] for key in p))
+
     def test_fetch_success_and_failure_logs_hide_source_secrets(self):
         url = "https://example-user:example-pass@source.invalid/path-secret?token=query-secret#fragment-secret"
         self.run_aggregator([node()], sources=[url])
@@ -292,13 +319,42 @@ class HealthCheckTests(unittest.TestCase):
             stage_b.assert_not_called()
 
     def run_stage_b(self, payload=None, error=None, exited=False, popen_error=None,
-                    controller_error=None, shutdown_timeout=False):
+                    controller_error=None, shutdown_timeout=False, second=None, bad_status=None,
+                    uri_delays=None, missing_history=False):
         process = MagicMock()
         process.poll.return_value = 1 if exited else None
         if shutdown_timeout:
             process.wait.side_effect = [subprocess.TimeoutExpired("mihomo", 5), 0]
-        response = MagicMock()
-        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        rounds = [payload, payload if second is None else second]
+        calls = []
+        def respond(request, **kwargs):
+            url = urllib.parse.urlsplit(request.full_url)
+            if url.path.endswith("/delay"):
+                query = urllib.parse.parse_qs(url.query)
+                calls.append(query)
+                if error and len(calls) == 1:
+                    raise error
+                data = rounds[len(calls) - 1]
+                if isinstance(data, dict) and all(name.startswith("p_") for name in data):
+                    uris = {name.replace("p_", "u_", 1): ms for name, ms in data.items()}
+                    data = {**data, **(uris if uri_delays is None else uri_delays)}
+            else:
+                self.assertEqual(url.path, "/providers/proxies")
+                providers = {"default": {"proxies": []}, "feed_0": {"proxies": []}}
+                for i in range(2):
+                    for prefix, provider in (("p", "default"), ("u", "feed_0")):
+                        name = f"{prefix}_{i}_vless"
+                        history = []
+                        for index, delays in enumerate(rounds):
+                            ms = delays.get(f"p_{i}_vless", 0)
+                            if prefix == "u" and uri_delays is not None:
+                                ms = uri_delays.get(name, 0)
+                            history.append({"delay": 0 if bad_status == (name, index) else ms})
+                        info = {"alive": bool(history[-1]["delay"]), "history": history}
+                        extra = {} if missing_history else {"https://cp.cloudflare.com/generate_204": info}
+                        providers[provider]["proxies"].append({"name": name, "extra": extra})
+                data = {"providers": providers}
+            return io.BytesIO(json.dumps(data).encode())
         with tempfile.TemporaryDirectory() as parent:
             probe_dir = Path(parent) / "probe"
             probe_dir.mkdir()
@@ -306,9 +362,16 @@ class HealthCheckTests(unittest.TestCase):
                     patch.object(run.subprocess, "Popen", return_value=process, side_effect=popen_error) as start, \
                     patch.object(run.socket, "create_connection", return_value=MagicMock(), side_effect=controller_error), \
                     patch("time.sleep"), \
-                    patch.object(run.urllib.request, "urlopen", return_value=response, side_effect=error):
+                    patch.object(run.urllib.request, "urlopen", side_effect=respond):
                 try:
-                    return run._mihomo_delay_stage_b([node(), node(server="other.invalid")], "mihomo")
+                    result = run._mihomo_delay_stage_b([node(), node(server="other.invalid")], "mihomo")
+                    if result:
+                        self.assertEqual(len(calls), 2)
+                        for query in calls:
+                            self.assertEqual(query["url"], ["https://cp.cloudflare.com/generate_204"])
+                            self.assertEqual(query["expected"], ["204"])
+                            self.assertEqual(query["timeout"], ["2000"])
+                    return result
                 finally:
                     self.assertFalse(probe_dir.exists())
                     if not popen_error:
@@ -324,6 +387,32 @@ class HealthCheckTests(unittest.TestCase):
         self.assertEqual(result, [node()])
         self.assertEqual(self.run_stage_b({}), [])
 
+    def test_both_https_rounds_must_succeed_within_limit(self):
+        ok = {"p_0_vless": 2000}
+        self.assertEqual(self.run_stage_b(ok), [node()])
+        for failed in ({}, {"p_0_vless": 0}, {"p_0_vless": 2001}):
+            with self.subTest(failed=failed):
+                self.assertEqual(self.run_stage_b(ok, second=failed), [])
+                self.assertEqual(self.run_stage_b(failed, second=ok), [])
+        self.assertEqual(self.run_stage_b(ok, uri_delays={"u_0_vless": 2001}), [])
+        self.assertEqual(self.run_stage_b(ok, uri_delays={}), [])
+
+    def test_delay_alone_does_not_prove_status_204(self):
+        for name in ("p_0_vless", "u_0_vless"):
+            for index in (0, 1):
+                with self.subTest(name=name, index=index):
+                    self.assertEqual(self.run_stage_b({"p_0_vless": 100}, bad_status=(name, index)), [])
+        with self.assertRaises(run.HealthCheckError):
+            self.run_stage_b({"p_0_vless": 100}, missing_history=True)
+
+    def test_rank_uses_slower_round_and_exported_uri(self):
+        first = {"p_0_vless": 50, "p_1_vless": 500}
+        second = {"p_0_vless": 800, "p_1_vless": 600}
+        other = node(server="other.invalid")
+        self.assertEqual(self.run_stage_b(first, second=second), [other, node()])
+        self.assertEqual(self.run_stage_b(first, second=second,
+                                          uri_delays={"u_0_vless": 110, "u_1_vless": 950}), [node(), other])
+
     def test_stage_b_failure_is_not_a_successful_empty_result(self):
         cases = ({"exited": True}, {"popen_error": OSError("example-secret")},
                  {"controller_error": OSError("example-secret")},
@@ -337,8 +426,21 @@ class HealthCheckTests(unittest.TestCase):
 
     def test_stage_b_504_accepts_only_valid_partial_delays(self):
         error = urllib.error.HTTPError("http://localhost", 504, "timeout", {},
-                                       io.BytesIO(b'{"p_0_vless":120}'))
-        self.assertEqual(self.run_stage_b(error=error), [node()])
+                                       io.BytesIO(b'{"p_0_vless":120,"u_0_vless":120}'))
+        self.assertEqual(self.run_stage_b({"p_0_vless": 120}, error=error), [node()])
+
+    def test_all_timeouts_in_a_group_return_no_nodes(self):
+        error = urllib.error.HTTPError("http://localhost", 504, "timeout", {},
+                                       io.BytesIO(b'{"message":"get delay: all proxies timeout"}'))
+        self.assertEqual(self.run_stage_b({}, error=error), [])
+
+    def test_dead_batch_does_not_hide_a_later_vmess_only_batch(self):
+        groups = {"first": {"p0", "u0"}, "second": {"u1"}}
+        status = {"alive": True, "history": [{"delay": 1400}, {"delay": 900}]}
+        vmess = {"name": "u1", "extra": {run.CHECK_URL: status}}
+        responses = [{}, {"u1": 1400}, {"u1": 900}, {"providers": {"feed": {"proxies": [vmess]}}}]
+        with patch.object(run, "_controller_json", side_effect=responses):
+            self.assertEqual(run._verified_delays("http://localhost", groups), {"u1": 1400})
 
     def test_unresponsive_process_is_killed_and_reaped(self):
         self.assertEqual(self.run_stage_b({"p_0_vless": 120}, shutdown_timeout=True), [node()])

@@ -29,6 +29,7 @@ body:
       options:
         - 全量（subscribe.txt）
         - 精选（selected.txt）
+        - ISP 优选（isp.txt）
         - Clash（clash.yaml）
         - Hysteria2（hysteriaNode.txt）
         - VLESS（vless.txt）

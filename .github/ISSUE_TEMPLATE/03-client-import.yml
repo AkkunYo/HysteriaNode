@@ -25,6 +25,7 @@ body:
         - clash.yaml
         - subscribe.txt
         - selected.txt
+        - isp.txt
         - hysteriaNode.txt
         - vless.txt
         - vmess.txt

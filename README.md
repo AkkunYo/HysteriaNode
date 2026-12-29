@@ -15,8 +15,10 @@
 - **多协议聚合**：支持 Hysteria2、VLESS、VMess、Trojan 等主流协议。
 - **双阶段测活保障**：
   - **Stage A**：高并发异步探测，毫秒级剔除离线断连节点（针对 Hysteria2 等 UDP 协议智能放行，避免误杀）。
-  - **Stage B**：进行真实网络延迟探测，过滤握手失败及假活节点，确保节点高可用。
-- **标准化地区命名**：基于 GeoIP 离线数据库自动识别节点真实出口 IP 归属地，规范化输出国旗 Emoji、中文地区名称与协议类型标签（如 `🇯🇵 日本 01 [VLESS]`）。
+  - **Stage B**：Mihomo 分批检测导出的订阅链接和对应的 Clash 配置。连续两轮 HTTPS 请求均返回 204，且每轮耗时不超过 **2000 毫秒**，节点才会发布。VMess 只提供订阅链接，仅检测链接。
+- **去重与精选**：忽略显示名称，合并连接参数相同的订阅链接。按最慢一次请求的耗时从低到高排序，精选列表每个目标地区最多保留两个不同的服务器与端口组合。
+- **测量范围**：耗时包含连接和 TLS 握手，反映发布时 GitHub Actions 的网络状况。测活失败或没有合格节点时，保留上次成功发布的订阅。
+- **标准化地区命名**：根据节点服务器地址或 DNS 解析结果查询 GeoIP，输出国旗、中文地区名称与协议类型（如 `🇯🇵 日本 01 [VLESS]`）。中转节点的实际出口可能位于其他地区。
 - **定期自动更新**：GitHub Actions 每 6 小时自动聚合校验并发布至 Releases (Pre-release)，源码仓库保持干净零提交。
 
 ## 订阅链接一览
@@ -32,6 +34,17 @@
 | **VLESS 独立** | 仅 VLESS 协议 | [下载 / 导入](https://github.com/AkkunYo/HysteriaNode/releases/download/prerelease/vless.txt) | [点击复制 / 导入](https://hk.gh-proxy.org/https://github.com/AkkunYo/HysteriaNode/releases/download/prerelease/vless.txt) |
 | **VMess 独立** | 仅 VMess 协议 | [下载 / 导入](https://github.com/AkkunYo/HysteriaNode/releases/download/prerelease/vmess.txt) | [点击复制 / 导入](https://hk.gh-proxy.org/https://github.com/AkkunYo/HysteriaNode/releases/download/prerelease/vmess.txt) |
 | **Trojan 独立** | 仅 Trojan 协议 | [下载 / 导入](https://github.com/AkkunYo/HysteriaNode/releases/download/prerelease/trojan.txt) | [点击复制 / 导入](https://hk.gh-proxy.org/https://github.com/AkkunYo/HysteriaNode/releases/download/prerelease/trojan.txt) |
+
+### ISP 优选订阅
+
+订阅地址为 [isp.txt](https://github.com/AkkunYo/HysteriaNode/releases/download/prerelease/isp.txt)，可用 `-ISP$` 匹配全部入选节点。
+
+GitHub Actions 在生成全量订阅后运行 `python3 isp.py`。只有筛选到合格节点时，才会在 Release 中更新 `isp.txt`。首次筛选没有结果时不会创建附件。后续空结果、超时或筛选失败时保留旧版，请查看附件的更新时间。网站上的七类订阅保持独立。
+
+1. Mihomo 通过各节点访问 ipify 和 IPQuery，要求两个 HTTPS 服务返回相同的公网出口。相同出口只保留原测活排序中最靠前的节点。出口查询的单次连接超时为 5 秒，全量订阅仍使用双轮 2000 毫秒的标准。
+2. 排除机房、移动网络、已识别的云厂商、VPN 和 Tor 出口。单独的代理标记不会触发淘汰。配置 GitHub Actions Secret `IPAPI_IS_KEY` 后，使用 [ipapi.is](https://ipapi.is/docs.html) 完整接口。未配置时使用 IPLocate。查询仅向分类服务提供出口 IP，不发送订阅内容。
+3. [ProxyCheck](https://proxycheck.io/api/) 明确标记为住宅网络，且 ASN 和运营主体均属于 ISP 时，标为 `[家宽]-ISP`。这是数据库判断，无法验证实际装机地址。明确标为托管或无线网络的出口不收录。
+4. 收录所有符合条件的家宽节点。少于 10 条时优先补充 `[疑似家宽]-ISP`，包括住宅类型明确但 ASN 属于企业的 ISP，以及分配类型为空但 ASN 和运营主体均属于 ISP 的出口。仍不足 10 条时，按测活排序补充 ASN 和运营主体均为 ISP 的企业网络，单独标为 `[企业]-ISP`。分类请求失败时跳过对应节点。匿名 ProxyCheck 每轮最多查询 25 个候选，遇到限流停止查询。
 
 ## 客户端支持与使用说明
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import contextlib
 import sys
 import re
 import json
@@ -27,25 +28,20 @@ except ImportError:
 # Default Sources (fallback if environment variable is not provided)
 DEFAULT_SOURCES = []
 SUPPORTED_PROTOCOLS = {"vmess", "vless", "trojan", "hysteria2", "hy2", "tuic"}
+CHECK_URL = "https://cp.cloudflare.com/generate_204"
+MAX_DELAY_MS = 2000
+CHECK_ROUNDS = 2
+CHECK_BATCH_SIZE = 32  # At most 64 concurrent requests including Clash and URI variants.
 
 
 class HealthCheckError(RuntimeError):
     """Raised when node health verification cannot establish a safe result."""
 
 
-def _redacted_source(url):
-    """Return a source label that never includes credentials or URL parameters."""
-    try:
-        parsed = urllib.parse.urlsplit(str(url))
-        host = parsed.hostname or "unknown-host"
-        return f"{parsed.scheme or 'source'}://{host}"
-    except Exception:
-        return "source"
-
-
 def _source_label(url, index=None):
-    prefix = f"source #{index}" if index is not None else "source"
-    return f"{prefix} ({_redacted_source(url)})"
+    # Hostnames can contain usernames and per-subscriber tokens too.
+    return f"source #{index}" if index is not None else "source"
+
 
 def log(msg):
     print(f"[*] {msg}")
@@ -674,7 +670,7 @@ async def _check_single_tcp(p, sem, timeout=2.0):
         except Exception:
             return None
 
-async def _tcp_ping_stage_a(proxies, max_concurrency=250, timeout=2.0):
+async def _tcp_ping_stage_a(proxies, max_concurrency=64, timeout=MAX_DELAY_MS / 1000):
     sem = asyncio.Semaphore(max_concurrency)
     tasks = [_check_single_tcp(p, sem, timeout) for p in proxies]
     results = await asyncio.gather(*tasks)
@@ -695,40 +691,119 @@ def find_mihomo_executable():
             return str(c)
     return None
 
-def _mihomo_delay_stage_b(proxies, mihomo_bin, timeout_ms=3500):
-    if not proxies:
-        return []
-    if not mihomo_bin:
-        raise HealthCheckError("Mihomo executable is unavailable")
-
-    named_proxies = []
-    for idx, p in enumerate(proxies):
-        p_copy = dict(p)
-        # Ensure unique ascii name for internal mihomo controller routing
-        p_copy['name'] = f"p_{idx}_{p_copy.get('type')}"
-        named_proxies.append(p_copy)
-
-    node_names = [p['name'] for p in named_proxies]
-    controller_port = 19996
+def _probe_config(proxies, temp_dir, controller_port):
+    """Let Mihomo import both the exported URIs and the original Clash options."""
     cfg = {
-        'mixed-port': 18886,
-        'external-controller': f"127.0.0.1:{controller_port}",
-        'mode': 'rule',
-        'log-level': 'silent',
-        'proxies': named_proxies,
-        'proxy-groups': [
-            {
-                'name': 'check_group',
-                'type': 'select',
-                'proxies': node_names
-            }
-        ]
+        "external-controller": f"127.0.0.1:{controller_port}",
+        "log-level": "silent",
+        "unified-delay": False,  # Include connection and TLS setup in the measurement.
+        "proxies": [], "proxy-providers": {}, "proxy-groups": [],
     }
+    candidates = []
+    batches = {}
+    for start in range(0, len(proxies), CHECK_BATCH_SIZE):
+        feed = f"feed_{start}"
+        group = f"check_{start}"
+        links, clash_names, names = [], [], set()
+        for i, proxy in enumerate(proxies[start:start + CHECK_BATCH_SIZE], start):
+            protocol = proxy["type"]
+            uri_name = f"u_{i}_{protocol}"
+            try:
+                link = to_link(dict(proxy, name=uri_name))
+            except Exception as error:
+                log(f"Skipping node #{i + 1}: link conversion failed ({type(error).__name__})")
+                continue
+            if not link or len(link.splitlines()) != 1:
+                continue
+            links.append(link)
+            required = [uri_name]
+            if protocol != "vmess":  # VMess is only published as a URI.
+                clash_name = f"p_{i}_{protocol}"
+                cfg["proxies"].append(dict(proxy, name=clash_name))
+                clash_names.append(clash_name)
+                required.append(clash_name)
+            names.update(required)
+            candidates.append((proxy, required))
+        if not links:
+            continue
+        filename = f"{feed}.txt"
+        Path(temp_dir, filename).write_text("\n".join(links) + "\n", encoding="utf-8")
+        cfg["proxy-providers"][feed] = {
+            "type": "file", "path": f"./{filename}", "health-check": {"enable": False},
+        }
+        cfg["proxy-groups"].append({
+            "name": group, "type": "select", "proxies": clash_names, "use": [feed],
+        })
+        batches[group] = names
+    return cfg, batches, candidates
 
-    temp_dir = None
-    proc = None
+
+def _controller_json(url):
     try:
-        temp_dir = tempfile.mkdtemp(prefix="mihomo_probe_")
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as res:
+            return json.load(res)
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code != 504 or "/delay?" not in url:
+                raise HealthCheckError(f"Mihomo controller returned HTTP {error.code}") from None
+            payload = json.load(error)
+            # A whole batch can time out. Other batches may still have working nodes.
+            if payload == {"message": "get delay: all proxies timeout"}:
+                return {}
+            return payload
+
+
+def _verified_delays(controller, batches):
+    query = urllib.parse.urlencode({"url": CHECK_URL, "expected": 204, "timeout": MAX_DELAY_MS})
+    active = {group: set(names) for group, names in batches.items()}
+    for round_no in range(CHECK_ROUNDS):
+        for group, remaining in active.items():
+            if not remaining:
+                continue
+            delays = _controller_json(f"{controller}/group/{group}/delay?{query}")
+            if not isinstance(delays, dict) or any(
+                name not in batches[group] or type(ms) not in (int, float) or not math.isfinite(ms)
+                for name, ms in delays.items()
+            ):
+                raise HealthCheckError("Mihomo controller returned invalid delay data")
+            remaining.intersection_update(name for name, ms in delays.items() if 0 < ms <= MAX_DELAY_MS)
+        count = sum(map(len, active.values()))
+        log(f"HTTPS round {round_no + 1}/{CHECK_ROUNDS}: {count} configurations within {MAX_DELAY_MS} ms.")
+        if not count:
+            return {}
+
+    # Group delay can be positive for a non-204 response. Only the per-URL
+    # history records zero when Mihomo's expected status check failed.
+    pending = set().union(*active.values())
+    providers = _controller_json(f"{controller}/providers/proxies")["providers"]
+    verified = {}
+    for provider in providers.values():
+        for item in provider["proxies"]:
+            name = item["name"]
+            if name not in pending:
+                continue
+            pending.remove(name)
+            status = item.get("extra", {}).get(CHECK_URL, {})
+            history = status.get("history", [])
+            if len(history) != CHECK_ROUNDS:
+                raise HealthCheckError("Mihomo returned incomplete HTTPS check history")
+            samples = [entry["delay"] for entry in history]
+            if status.get("alive") is True and all(
+                type(ms) in (int, float) and 0 < ms <= MAX_DELAY_MS for ms in samples
+            ):
+                verified[name] = max(samples)
+    if pending:
+        raise HealthCheckError("Mihomo omitted HTTPS check results")
+    return verified
+
+
+@contextlib.contextmanager
+def mihomo_controller(mihomo_bin, temp_dir, cfg):
+    """Run the local probe core without passing source or classification secrets."""
+    proc = None
+    controller = cfg["external-controller"]
+    controller_port = int(controller.rsplit(":", 1)[1])
+    try:
         cfg_file = os.path.join(temp_dir, "config.yaml")
         with open(cfg_file, 'w', encoding='utf-8') as f:
             yaml.safe_dump(cfg, f, allow_unicode=True)
@@ -736,6 +811,7 @@ def _mihomo_delay_stage_b(proxies, mihomo_bin, timeout_ms=3500):
         # Core errors can contain subscription credentials; never forward its output.
         proc = subprocess.Popen(
             [mihomo_bin, '-d', temp_dir, '-f', cfg_file],
+            env={key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "SystemRoot") if key in os.environ},
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
@@ -754,34 +830,7 @@ def _mihomo_delay_stage_b(proxies, mihomo_bin, timeout_ms=3500):
         if not controller_ready:
             raise HealthCheckError("Mihomo controller did not start")
 
-        url = (
-            f"http://127.0.0.1:{controller_port}/group/check_group/delay"
-            f"?timeout={timeout_ms}&url=http://cp.cloudflare.com/generate_204"
-        )
-        req = urllib.request.Request(url)
-        try:
-            with urllib.request.urlopen(req, timeout=60) as res:
-                delays = json.loads(res.read().decode('utf-8'))
-        except urllib.error.HTTPError as error:
-            # Only a 504 with a valid delay map may carry partial successful checks.
-            try:
-                if error.code != 504:
-                    raise HealthCheckError(f"Mihomo controller returned HTTP {error.code}") from None
-                delays = json.loads(error.read().decode('utf-8'))
-            finally:
-                error.close()
-
-        if not isinstance(delays, dict) or any(
-            name not in node_names or type(delay) not in (int, float) or not math.isfinite(delay)
-            for name, delay in delays.items()
-        ):
-            raise HealthCheckError("Mihomo controller returned invalid delay data")
-        alive_names = {name for name, delay in delays.items() if delay > 0}
-        return [orig for orig, named in zip(proxies, named_proxies) if named['name'] in alive_names]
-    except HealthCheckError:
-        raise
-    except Exception as error:
-        raise HealthCheckError(f"Mihomo verification failed ({type(error).__name__})") from None
+        yield f"http://{controller}"
     finally:
         try:
             if proc is not None:
@@ -794,9 +843,37 @@ def _mihomo_delay_stage_b(proxies, mihomo_bin, timeout_ms=3500):
                     proc.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise HealthCheckError(f"Mihomo cleanup failed ({type(error).__name__})") from None
-        finally:
-            if temp_dir is not None:
-                shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _mihomo_delay_stage_b(proxies, mihomo_bin):
+    if not proxies:
+        return []
+    if not mihomo_bin:
+        raise HealthCheckError("Mihomo executable is unavailable")
+
+    temp_dir = None
+    try:
+        temp_dir = tempfile.mkdtemp(prefix="mihomo_probe_")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            controller_port = sock.getsockname()[1]
+        cfg, batches, candidates = _probe_config(proxies, temp_dir, controller_port)
+        if not candidates:
+            return []
+        with mihomo_controller(mihomo_bin, temp_dir, cfg) as controller:
+            delays = _verified_delays(controller, batches)
+        # Rank by the slowest successful request, without attaching scores to the export.
+        ranked = [(max(delays[n] for n in names), proxy) for proxy, names in candidates
+                  if all(n in delays for n in names)]
+        ranked.sort(key=lambda pair: pair[0])
+        return [proxy for _, proxy in ranked]
+    except HealthCheckError:
+        raise
+    except Exception as error:
+        raise HealthCheckError(f"Mihomo verification failed ({type(error).__name__})") from None
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def filter_live_nodes(proxies):
@@ -818,7 +895,7 @@ def filter_live_nodes(proxies):
     if not mihomo_bin:
         raise HealthCheckError("Mihomo executable is unavailable")
 
-    log(f"Stage B: Mihomo HTTP 204 real handshake check using {mihomo_bin}...")
+    log(f"Stage B: {CHECK_ROUNDS} HTTPS 204 checks, limit {MAX_DELAY_MS} ms per request...")
     t2 = time.time()
     stage_b_alive = _mihomo_delay_stage_b(stage_a_alive, mihomo_bin)
     t3 = time.time()
@@ -995,7 +1072,7 @@ def main():
         log("No valid nodes found! Exiting.")
         sys.exit(1)
 
-    # Health check pipeline: Stage A (TCP ping) + Stage B (Mihomo HTTP 204 real handshake)
+    # The checker returns the fastest verified configurations first.
     try:
         valid_proxies = filter_live_nodes(valid_proxies)
     except HealthCheckError as e:
@@ -1009,19 +1086,26 @@ def main():
     # Standardize node names using GeoIP + Country Code + Protocol
     valid_proxies = standardize_proxy_names(valid_proxies)
 
-    # Write share links to subscribe.txt
+    # Distinct input configurations may serialize to the same subscription.
+    # Keep the fastest verified representative. VMess embeds its name in base64.
     lines = []
     export_proxies = []
+    seen_links = set()
     for index, p in enumerate(valid_proxies, start=1):
         try:
             link = to_link(p)
+            if not link:
+                continue
+            identity = to_link(dict(p, name="")) if p["type"] == "vmess" else link.partition("#")[0]
         except Exception as e:
             # Do not log node credentials or exception messages containing input data.
             log(f"Skipping node #{index}: link conversion failed ({type(e).__name__})")
             continue
-        if link:
-            export_proxies.append(p)
-            lines.append(link)
+        if identity in seen_links:
+            continue
+        seen_links.add(identity)
+        export_proxies.append(p)
+        lines.append(link)
 
     # Exclude failed conversions from selected/type/Clash exports as well.
     valid_proxies = export_proxies
@@ -1056,31 +1140,23 @@ def main():
         ("印尼", "ID", r"(?i)(印尼|印度尼西亚|\bID\b|Indonesia|Jakarta|雅加达)"),
         ("荷兰", "NL", r"(?i)(荷兰|\bNL\b|Netherlands|Amsterdam|阿姆斯特丹)"),
     ]
-    selected_proxies = []
+    selected_links = []
     selected_keys = set()
     for c_name, iso, regex in target_countries:
         pattern = re.compile(regex)
         matched = []
-        for p in valid_proxies:
-            p_key = (p.get("server"), p.get("port"), p.get("type"))
+        for p, link in zip(valid_proxies, lines):
+            p_key = (p["server"].lower(), p["port"])
             if p_key in selected_keys:
                 continue
-            # 严格依据真实出口 GeoIP 国家/ISO 匹配，若不匹配再用无歧义正则兜底，杜绝跨国误判
-            if p.get("_country") == c_name or p.get("_iso") == iso:
-                matched.append(p)
+            # 依据节点服务器 GeoIP 国家/ISO 匹配，若不匹配再用无歧义正则兜底，杜绝跨国误判
+            if (p.get("_country") == c_name or p.get("_iso") == iso
+                    or (not p.get("_country") and not p.get("_iso") and pattern.search(p.get("name", "")))):
+                selected_keys.add(p_key)
+                matched.append(link)
                 if len(matched) == 2:
                     break
-            elif pattern.search(p.get("name", "")):
-                if not p.get("_country") or p.get("_country") == c_name:
-                    matched.append(p)
-                    if len(matched) == 2:
-                        break
-        for p in matched:
-            selected_keys.add((p.get("server"), p.get("port"), p.get("type")))
-            selected_proxies.append(p)
-
-    selected_links = [to_link(p) for p in selected_proxies]
-    selected_links = [l for l in selected_links if l]
+        selected_links.extend(matched)
     Path('./selected.txt').write_text("\n".join(selected_links) + "\n")
     log(f"Generated selected.txt with {len(selected_links)} nodes across target countries")
 
@@ -1092,12 +1168,10 @@ def main():
         f.unlink()
 
     for proto in ["vmess", "vless", "trojan"]:
-        proto_proxies = [p for p in valid_proxies if p.get("type") == proto or (proto == "hysteria2" and p.get("type") == "hy2")]
-        proto_links = [to_link(p) for p in proto_proxies]
-        proto_links = [l for l in proto_links if l]
-        if proto_links:
-            (type_dir / f"{proto}.txt").write_text("\n".join(proto_links) + "\n")
-            log(f"Generated type/{proto}.txt with {len(proto_links)} nodes")
+        proto_links = [link for link in lines if link.startswith(f"{proto}://")]
+        # Replace the old Release asset even when no node of this type qualified.
+        (type_dir / f"{proto}.txt").write_text("\n".join(proto_links) + "\n")
+        log(f"Generated type/{proto}.txt with {len(proto_links)} nodes")
 
     # Prepare yaml directory
     yaml_dir = Path('./yaml')
@@ -1151,8 +1225,9 @@ def main():
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     note_content = (
         f"## 🚀 节点自动更新 ({now_str} CST)\n\n"
+        f"- **筛选标准**: 发布环境连续 {CHECK_ROUNDS} 轮 HTTPS 204 检测通过，每轮不超过 {MAX_DELAY_MS} ms\n"
         f"- **可用总节点数**: `{len(lines)}`\n"
-        f"- **特选指定国家数**: `{len(selected_links)}` (16个指定国家，每国至多2个)\n"
+        f"- **精选节点数**: `{len(selected_links)}` (16 个指定国家，每国至多 2 个，优先保留最慢一轮耗时较短的节点)\n"
         f"- **Hysteria2 节点数**: `{len(hy2_links)}`\n\n"
         "### 📦 包含附件\n"
         "- `subscribe.txt` (全量聚合订阅)\n"
